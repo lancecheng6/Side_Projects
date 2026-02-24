@@ -28,7 +28,25 @@ typedef struct {
     float history[HISTORY_SIZE];
     bool connected;
     float lastValue; // 用於平滑補點 (選用)
+    double timeAccumulator; // 新增：用來累計時間
+	double targetInterval; // 新增：存放目前生效的更新週期
 } ProducerTracker;
+
+// --- 採樣頻率單位枚舉 ---
+typedef enum { UNIT_HZ, UNIT_KHZ, UNIT_MHZ, UNIT_GHZ, UNIT_SEC, UNIT_MSEC, UNIT_USEC, UNIT_NSEC } SampleUnit;
+const char* UnitStrings[] = { "Hz", "KHz", "MHz", "GHz", "sec", "msec", "usec", "nsec" };
+
+typedef struct {
+    char valueStr[16];   // 輸入的數值字串
+    SampleUnit unit;     // 選定的單位
+    bool dropdownOpen;   // 下拉選單是否展開
+} ChannelSetup;
+
+// --- 新增 UI 狀態變數 ---
+bool g_showSetupMenu = false;       // 是否顯示 Setup 下拉選單
+bool g_showSetupWindow = false;     // 是否顯示 10 通道配置彈窗
+ChannelSetup g_chConfigs[MAX_CHANNELS]; // 各通道配置存儲
+int g_activeInputIdx = -1;          // 當前正在輸入的通道索引 (-1 代表無)
 
 // 全域狀態
 ProducerTracker g_producers[MAX_CHANNELS] = { 0 };
@@ -108,54 +126,117 @@ void DrawChartAxis(Rectangle area, int chIdx, Color col, const char* title, bool
         DrawLineEx(p1, p2, 2.0f, col);
     }
     EndScissorMode();
-
     DrawText(title, (int)graph.x + 5, (int)graph.y + 5, 18, col);
 }
+
+void DrawSetupWindow() {
+    if (!g_showSetupWindow) return;
+
+    // 繪製半透明背景遮罩
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), (Color){0, 0, 0, 150});
+    
+    // 繪製視窗本體
+    Rectangle win = { 200, 100, 600, 520 };
+    DrawRectangleRec(win, (Color){45, 45, 55, 255});
+    DrawRectangleLinesEx(win, 2, LIGHTGRAY);
+    DrawText("Sampling Rate Configuration", 220, 115, 20, SKYBLUE);
+
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        float y = 150 + i * 45.0f;
+        
+        // 1. 通道標籤
+        DrawText(TextFormat("CH %d:", i + 1), 250, y + 5, 18, WHITE);
+
+        // 2. 輸入框
+        Rectangle inputRect = { 350, y, 100, 30 };
+        DrawRectangleRec(inputRect, (g_activeInputIdx == i) ? LIGHTGRAY : GRAY);
+        DrawText(g_chConfigs[i].valueStr, inputRect.x + 5, inputRect.y + 5, 18, BLACK);
+
+        // 3. 下拉選單按鈕
+        Rectangle dropRect = { 460, y, 80, 30 };
+        DrawRectangleRec(dropRect, DARKGRAY);
+        DrawText(UnitStrings[g_chConfigs[i].unit], dropRect.x + 5, dropRect.y + 5, 18, WHITE);
+        DrawTriangle((Vector2){dropRect.x + 65, dropRect.y + 10}, 
+                     (Vector2){dropRect.x + 55, dropRect.y + 10}, 
+                     (Vector2){dropRect.x + 60, dropRect.y + 20}, WHITE);
+
+        // 4. 下拉選項列表 (這部分需要在所有行畫完後再畫，避免被遮擋，此處為簡化邏輯)
+        if (g_chConfigs[i].dropdownOpen) {
+            for (int j = 0; j < 8; j++) {
+                Rectangle itemRect = { dropRect.x, dropRect.y + (j + 1) * 30, 80, 30 };
+                DrawRectangleRec(itemRect, DARKGRAY);
+                if (CheckCollisionPointRec(GetMousePosition(), itemRect)) {
+                    DrawRectangleLinesEx(itemRect, 1, YELLOW);
+                    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+                        g_chConfigs[i].unit = (SampleUnit)j;
+                        g_chConfigs[i].dropdownOpen = false;
+                    }
+                }
+                DrawText(UnitStrings[j], itemRect.x + 5, itemRect.y + 5, 16, WHITE);
+            }
+        }
+    }
+	// --- 這裡才是正確的「畫出確認鍵」位置 ---
+    Rectangle confirmBtn = { 200 + 600 - 120, 100 + 520 - 50, 100, 35 };
+    bool mouseOnConfirm = CheckCollisionPointRec(GetMousePosition(), confirmBtn);
+    DrawRectangleRec(confirmBtn, mouseOnConfirm ? SKYBLUE : DARKBLUE);
+    DrawRectangleLinesEx(confirmBtn, 2, WHITE);
+    DrawText("CONFIRM", confirmBtn.x + 12, confirmBtn.y + 10, 16, WHITE);
+}
+
 
 void UpdateData() {
     if (!is_monitoring || is_paused) return;
 
-    // 1. 全域時間前進
-    g_globalFrameCount++;
+    float deltaTime = GetFrameTime();
+    g_globalFrameCount++; 
 
     for (int i = 0; i < g_producerCount && i < MAX_CHANNELS; i++) {
         if (!g_producers[i].connected) {
             TryConnectProducer(i);
-            // 如果還是沒連線，這時候才補 0 (這是你要求的起始零位線)
+            if (g_producers[i].connected && g_producers[i].pBuf != NULL) {
+                g_producers[i].pBuf->status = is_monitoring ? 1 : 0;
+            }
             g_producers[i].history[g_globalFrameCount % HISTORY_SIZE] = 0.0f;
             continue;
         }
 
-        // --- 關鍵修正點：獲取最新數據 ---
-        if (g_producers[i].pBuf != NULL) {
-            g_producers[i].pBuf->status = 1;
-            
+        // --- 直接使用已經「導入」的 targetInterval，不要再用 atof 了 ---
+        double targetInterval = g_producers[i].targetInterval;
+        if (targetInterval <= 0) targetInterval = 0.016; // 預設 60Hz 的間隔
+
+        g_producers[i].timeAccumulator += deltaTime;
+
+        if (g_producers[i].timeAccumulator >= targetInterval) {
             if (WaitForSingleObject(g_producers[i].hMutex, 0) == WAIT_OBJECT_0) {
                 SharedRingBuffer* rb = g_producers[i].pBuf;
-                
                 if (rb->tail != rb->head) {
-                    // 有新數據：抓取最新的一筆
-                    float latestValue = 0.0f;
                     while (rb->tail != rb->head) {
-                        latestValue = rb->data[rb->tail];
+                        g_producers[i].lastValue = rb->data[rb->tail];
                         rb->tail = (rb->tail + 1) % rb->capacity;
                     }
-                    g_producers[i].lastValue = latestValue; // 更新最後紀錄值
-                } 
-                // 如果 (rb->tail == rb->head)，代表這幀生產者還沒產出新點
-                // 此時我們不做任何事，g_producers[i].lastValue 會保持上一次的值
-                
+                }
                 ReleaseMutex(g_producers[i].hMutex);
             }
+            g_producers[i].timeAccumulator -= targetInterval;
+            if (g_producers[i].timeAccumulator > targetInterval) g_producers[i].timeAccumulator = 0; 
         }
-        
-        // 永遠將「最後一個有效值」存入當前的全域時間點
-        // 這樣波型就會是連續的，不會出現掉到 0 的尖刺
         g_producers[i].history[g_globalFrameCount % HISTORY_SIZE] = g_producers[i].lastValue;
     }
 }
 
 int main(void) {
+    // 初始化通道配置
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        strcpy(g_chConfigs[i].valueStr, "1.0");
+        g_chConfigs[i].unit = UNIT_KHZ;
+        g_chConfigs[i].dropdownOpen = false;
+		g_producers[i].timeAccumulator = 0.0; // 確保累計時間從 0 開始
+        g_producers[i].lastValue = 0.0f;
+		
+		// --- 建議補上這一行，讓初始頻率與 UI 顯示一致 (1KHz = 0.001s) ---
+        g_producers[i].targetInterval = 0.001;
+    }
     InitWindow(1000, 700, "Scope - Total Global Sync");
     SetTargetFPS(60);
 
@@ -163,24 +244,114 @@ int main(void) {
     bool inputActive = false;
 
     while (!WindowShouldClose()) {
+
+// --- 偵錯工具：按下 L 鍵抓取共享記憶體快照 ---
+        if (IsKeyPressed(KEY_L)) {
+            FILE *f = fopen("RAM.log", "w");
+            if (f) {
+                fprintf(f, "--- Shared Memory Snapshot (CH1) ---\n");
+                if (g_producers[0].connected && g_producers[0].pBuf != NULL) {
+                    SharedRingBuffer* rb = g_producers[0].pBuf;
+                    fprintf(f, "Status: CONNECTED\n");
+                    fprintf(f, "Head Index: %d\n", rb->head);
+                    fprintf(f, "Tail Index: %d\n", rb->tail);
+                    fprintf(f, "Capacity: %d\n", rb->capacity);
+                    fprintf(f, "\n--- Last 20 Samples in Buffer ---\n");
+                    
+                    // 抓取緩衝區最後 20 個數據
+                    for (int j = 0; j < 20; j++) {
+                        fprintf(f, "[%d]: %.4f\n", j, rb->data[j]);
+                    }
+                } else {
+                    fprintf(f, "Status: DISCONNECTED or NULL Pointer\n");
+                    fprintf(f, "Handle: %p\n", g_producers[0].hMapFile);
+                }
+                fclose(f);
+            }
+        }
+
+
+
+
+
         // --- 邏輯更新 ---
         UpdateData();
 
         // --- UI 處理 ---
         Vector2 m = GetMousePosition();
         if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
-            inputActive = CheckCollisionPointRec(m, (Rectangle){110, 15, 60, 30});
-            if (CheckCollisionPointRec(m, (Rectangle){180, 15, 80, 30})) {
-                is_monitoring = !is_monitoring;
-                if (is_monitoring) {
-                    g_globalFrameCount = 0; // 按下 START 全域重置
-                    for(int i=0; i<MAX_CHANNELS; i++) {
-                        memset(g_producers[i].history, 0, sizeof(float)*HISTORY_SIZE);
+            Vector2 m = GetMousePosition();
+            bool handled = false; // 新增一個標記，確保一次點擊只做一件事
+
+            // 1. 優先處理「大視窗」內部的點擊
+            if (g_showSetupWindow) {
+                if (CheckCollisionPointRec(m, (Rectangle){ 200, 100, 600, 520 })) {
+                    for (int i = 0; i < MAX_CHANNELS; i++) {
+                        float y = 150 + i * 45.0f;
+                        if (CheckCollisionPointRec(m, (Rectangle){ 350, y, 100, 30 })) g_activeInputIdx = i;
+                        if (CheckCollisionPointRec(m, (Rectangle){ 460, y, 80, 30 })) g_chConfigs[i].dropdownOpen = !g_chConfigs[i].dropdownOpen;
                     }
+                    handled = true; // 點擊在視窗內，處理完了
+					
+					// 檢查是否點擊了 CONFIRM 按鈕
+                Rectangle confirmBtn = { 200 + 600 - 120, 100 + 520 - 50, 100, 35 };
+					if (CheckCollisionPointRec(m, confirmBtn)) {
+						// 1. 將所有設定值導入到程式變數內
+						for (int i = 0; i < MAX_CHANNELS; i++) {
+							double val = atof(g_chConfigs[i].valueStr);
+							if (val <= 0) val = 1.0;
+
+							double interval = 1.0;
+							switch (g_chConfigs[i].unit) {
+								case UNIT_HZ:   interval = 1.0 / val; break;
+								case UNIT_KHZ:  interval = 1.0 / (val * 1000.0); break;
+								case UNIT_MHZ:  interval = 1.0 / (val * 1000000.0); break;
+								case UNIT_GHZ:  interval = 1.0 / (val * 1000000000.0); break;
+								case UNIT_SEC:  interval = val; break;
+								case UNIT_MSEC: interval = val / 1000.0; break;
+								case UNIT_USEC: interval = val / 1000000.0; break;
+								case UNIT_NSEC: interval = val / 1000000000.0; break;
+							}
+							g_producers[i].targetInterval = interval;
+						}
+
+						// 2. 關閉視窗
+						g_showSetupWindow = false;
+						g_activeInputIdx = -1;
+						handled = true;
+					}
+                } else {
+                    g_showSetupWindow = false; // 點擊視窗外
+                    g_activeInputIdx = -1;
+                    handled = true;
                 }
             }
-            if (CheckCollisionPointRec(m, (Rectangle){270, 15, 80, 30})) is_paused = !is_paused;
-            if (CheckCollisionPointRec(m, (Rectangle){850, 15, 130, 30})) displayMode = !displayMode;
+
+            // 2. 如果大視窗沒處理，處理「小選單」點擊
+            if (!handled && g_showSetupMenu) {
+                if (CheckCollisionPointRec(m, (Rectangle){ 360, 45, 250, 30 })) {
+                    g_showSetupWindow = true;
+                    g_showSetupMenu = false;
+                    handled = true;
+                }
+            }
+
+            // 3. 如果前面都沒處理，才處理「導覽列」按鈕
+            if (!handled) {
+                if (CheckCollisionPointRec(m, (Rectangle){ 110, 15, 60, 30 })) inputActive = true;
+                else inputActive = false;
+
+                if (CheckCollisionPointRec(m, (Rectangle){ 180, 15, 80, 30 })) {
+                    is_monitoring = !is_monitoring;
+                    for (int i = 0; i < MAX_CHANNELS; i++) {
+                        if (g_producers[i].connected && g_producers[i].pBuf != NULL)
+                            g_producers[i].pBuf->status = is_monitoring ? 1 : 0;
+                    }
+                }
+                if (CheckCollisionPointRec(m, (Rectangle){ 270, 15, 80, 30 })) is_paused = !is_paused;
+                if (CheckCollisionPointRec(m, (Rectangle){ 360, 15, 80, 30 })) g_showSetupMenu = !g_showSetupMenu;
+                if (CheckCollisionPointRec(m, (Rectangle){ 850, 15, 130, 30 })) displayMode = !displayMode;
+            }
         }
 
         if (inputActive) {
@@ -211,6 +382,34 @@ int main(void) {
                 g_producerCount = requestedCount;
             }
         }
+
+
+// ==========================================
+// 【就在這裡插入！】請把下方的程式碼貼在 inputActive 區塊的後面
+// ==========================================
+
+if (g_showSetupWindow && g_activeInputIdx != -1) {
+    int key = GetCharPressed();
+    while (key > 0) {
+        // 限制只能輸入數字與點，且長度不超過 10
+        if (((key >= '0' && key <= '9') || key == '.') && strlen(g_chConfigs[g_activeInputIdx].valueStr) < 10) {
+            int len = strlen(g_chConfigs[g_activeInputIdx].valueStr);
+            g_chConfigs[g_activeInputIdx].valueStr[len] = (char)key;
+            g_chConfigs[g_activeInputIdx].valueStr[len + 1] = '\0';
+        }
+        key = GetCharPressed();
+    }
+
+    if (IsKeyPressed(KEY_BACKSPACE)) {
+        int len = strlen(g_chConfigs[g_activeInputIdx].valueStr);
+        if (len > 0) g_chConfigs[g_activeInputIdx].valueStr[len - 1] = '\0';
+    }
+    
+    // 按下 Enter 或點擊其他地方結束輸入
+    if (IsKeyPressed(KEY_ENTER)) g_activeInputIdx = -1;
+}
+
+
 
         if (GetMouseWheelMove() != 0) {
             g_zoom -= GetMouseWheelMove() * 50;
@@ -264,6 +463,18 @@ int main(void) {
                     DrawChartAxis((Rectangle){10, startY, 980, availableH}, i, colors[i%6], "", false);
             }
         }
+        // 畫 Setup 按鈕與下拉選單 (蓋在波形上面)
+        DrawRectangleRec((Rectangle){360, 15, 80, 30}, DARKGRAY);
+        DrawText("Setup", 375, 22, 18, WHITE);
+
+        if (g_showSetupMenu) {
+            Rectangle subMenu = { 360, 45, 250, 30 };
+            DrawRectangleRec(subMenu, GRAY);
+            DrawRectangleLinesEx(subMenu, 1, WHITE);
+            DrawText("Setup each channel sampling rate", 365, 52, 16, BLACK);
+        }
+        // 畫彈出視窗 (蓋在最上層，甚至蓋住導覽列)
+        DrawSetupWindow();
         EndDrawing();
     }
 

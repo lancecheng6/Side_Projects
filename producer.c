@@ -30,7 +30,13 @@ int main(int argc, char* argv[]) {
     printf("Mapping: %s\nMutex: %s\n", mapName, mtxName);
 
     float angle = 0.0f;
+	int lastStatus = -1; // 確保這行在 while 之前宣告
     while (1) {
+		// 當狀態從 0 變 1 或 1 變 0 時印出訊息
+        if (rb->status != lastStatus) {
+            printf("Status changed: %s\n", rb->status ? "RUNNING" : "STOPPED");
+            lastStatus = rb->status;
+        }
         // 只有在消費者按下 START (status 為 1) 時才產生數據
         if (rb->status) {
             if (WaitForSingleObject(hMtx, INFINITE) == WAIT_OBJECT_0) {
