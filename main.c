@@ -50,6 +50,19 @@ int g_activeInputIdx = -1;          // 當前正在輸入的通道索引 (-1 代
 
 // 全域狀態
 ProducerTracker g_producers[MAX_CHANNELS] = { 0 };
+typedef enum { TRIGGER_RISING, TRIGGER_FALLING, TRIGGER_BOTH } TriggerMode;
+const char* TriggerModeStrings[] = { "Rising Edge", "Falling Edge", "Both Edges" };
+
+bool g_showTriggerWindow = false;           // 是否顯示觸發設置視窗
+int g_selectedTriggerCh_Temp = -1;         // 暫存：選中的觸發通道 (0-9, -1為無)
+int g_triggerMode_Temp = 0;                // 暫存：選中的觸發方式
+bool g_triggerDropdownOpen_Temp = false;   // 暫存：觸發方式下拉選單是否開啟
+
+int g_triggerChannel = -1;                 // 正式生效：觸發通道
+int g_triggerMode = 0;                     // 正式生效：觸發方式
+char g_triggerThresholdStr_Temp[16] = "0.0"; // 暫存：門檻值輸入字串
+float g_triggerThreshold = 0.0f;           // 正式生效：門檻值數值
+bool g_thresholdActive = false;            // 標記：門檻值輸入框是否處於輸入狀態
 int g_producerCount = 1;
 bool is_monitoring = false;
 bool is_paused = false;
@@ -183,7 +196,84 @@ void DrawSetupWindow() {
     DrawRectangleLinesEx(confirmBtn, 2, WHITE);
     DrawText("CONFIRM", confirmBtn.x + 12, confirmBtn.y + 10, 16, WHITE);
 }
+void DrawTriggerWindow() {
+    if (!g_showTriggerWindow) return;
 
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), (Color){0, 0, 0, 150});
+    Rectangle win = { 150, 120, 700, 450 }; 
+    DrawRectangleRec(win, (Color){240, 240, 240, 255}); 
+    DrawRectangleLinesEx(win, 3, BLACK);
+    DrawText("Trigger Channel & Mode Selection", win.x + win.width/2 - 120, win.y + 20, 22, BLACK);
+
+    for (int i = 0; i < 10; i++) {
+        int row = i / 5;
+        int col = i % 5;
+        float x = win.x + 50 + col * 130;
+        float y = win.y + 80 + row * 80;
+        Rectangle box = { x, y, 30, 30 };
+        if (CheckCollisionPointRec(GetMousePosition(), box) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+            if (g_selectedTriggerCh_Temp == i) g_selectedTriggerCh_Temp = -1;
+            else g_selectedTriggerCh_Temp = i;
+        }
+        DrawRectangleLinesEx(box, 2, BLACK);
+        if (g_selectedTriggerCh_Temp == i) DrawRectangle(box.x + 5, box.y + 5, 20, 20, BLACK);
+        DrawText(TextFormat("CH%d", i + 1), box.x + 40, box.y + 5, 20, BLACK);
+    }
+
+    Rectangle dropRect = { win.x + 50, win.y + 320, 280, 50 };
+    bool canSelectMode = (g_selectedTriggerCh_Temp != -1);
+    DrawRectangleLinesEx(dropRect, 2, canSelectMode ? BLACK : LIGHTGRAY);
+    DrawText(canSelectMode ? TriggerModeStrings[g_triggerMode_Temp] : "選擇觸發方式", dropRect.x + 20, dropRect.y + 15, 20, canSelectMode ? BLACK : LIGHTGRAY);
+
+    if (canSelectMode) {
+        if (CheckCollisionPointRec(GetMousePosition(), dropRect) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) g_triggerDropdownOpen_Temp = !g_triggerDropdownOpen_Temp;
+        if (g_triggerDropdownOpen_Temp) {
+            for (int j = 0; j < 3; j++) {
+                Rectangle item = { dropRect.x, dropRect.y + 50 + j * 40, dropRect.width, 40 };
+                DrawRectangleRec(item, WHITE); DrawRectangleLinesEx(item, 1, BLACK);
+                if (CheckCollisionPointRec(GetMousePosition(), item)) {
+                    DrawRectangleRec(item, LIGHTGRAY);
+                    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) { g_triggerMode_Temp = j; g_triggerDropdownOpen_Temp = false; }
+                }
+                DrawText(TriggerModeStrings[j], item.x + 20, item.y + 10, 18, BLACK);
+            }
+        }
+    }
+
+// 1. Threshold 欄位：文字座落在輸入框正上方
+    Rectangle threshRect = { win.x + 400, win.y + 320, 120, 50 }; 
+    // 將文字置於框的正上方 (y 減去 30 像素)
+    DrawText("Threshold", threshRect.x + (threshRect.width/2 - MeasureText("Threshold", 20)/2), threshRect.y - 30, 20, BLACK);
+    
+    DrawRectangleRec(threshRect, g_thresholdActive ? WHITE : LIGHTGRAY);
+    DrawRectangleLinesEx(threshRect, 2, BLACK);
+    DrawText(g_triggerThresholdStr_Temp, threshRect.x + 10, threshRect.y + 15, 20, BLACK);
+    DrawText("V", threshRect.x + 130, threshRect.y + 15, 20, BLACK);
+
+    // 處理 Threshold 點擊判定
+    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+        if (CheckCollisionPointRec(GetMousePosition(), threshRect)) {
+            g_thresholdActive = true;
+            g_activeInputIdx = -1; 
+        } else {
+            g_thresholdActive = false;
+        }
+    }
+
+    // 2. 確認按鈕：維持原本位置但優化文字置中與大小
+    Rectangle confirmBtn = { win.x + win.width - 150, win.y + win.height - 70, 110, 45 };
+    if (CheckCollisionPointRec(GetMousePosition(), confirmBtn) && IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) {
+        g_triggerChannel = g_selectedTriggerCh_Temp;
+        g_triggerMode = g_triggerMode_Temp;
+        g_triggerThreshold = (float)atof(g_triggerThresholdStr_Temp); 
+        g_showTriggerWindow = false;
+        g_thresholdActive = false;
+    }
+    DrawRectangleLinesEx(confirmBtn, 2, BLACK);
+    // 使用 16 號字體並計算置中偏移
+    int textW = MeasureText("CONFIRM", 16);
+    DrawText("CONFIRM", confirmBtn.x + (confirmBtn.width/2 - textW/2), confirmBtn.y + 15, 16, BLACK); 
+}
 
 void UpdateData() {
     if (!is_monitoring || is_paused) return;
@@ -225,6 +315,25 @@ void UpdateData() {
     }
 }
 
+void SaveTriggerSettings() {
+    FILE *f = fopen("trigger_config.txt", "w");
+    if (f) {
+        fprintf(f, "%d %d %f", g_triggerChannel, g_triggerMode, g_triggerThreshold);
+        fclose(f);
+    }
+}
+
+void LoadTriggerSettings() {
+    FILE *f = fopen("trigger_config.txt", "r");
+    if (f) {
+        fscanf(f, "%d %d %f", &g_triggerChannel, &g_triggerMode, &g_triggerThreshold);
+        sprintf(g_triggerThresholdStr_Temp, "%.2f", g_triggerThreshold);
+        g_selectedTriggerCh_Temp = g_triggerChannel;
+        g_triggerMode_Temp = g_triggerMode;
+        fclose(f);
+    }
+}
+
 int main(void) {
     // 初始化通道配置
     for (int i = 0; i < MAX_CHANNELS; i++) {
@@ -238,6 +347,7 @@ int main(void) {
         g_producers[i].targetInterval = 0.001;
     }
     InitWindow(1000, 700, "Scope - Total Global Sync");
+	LoadTriggerSettings();
     SetTargetFPS(60);
 
     char inputBuf[10] = "1";
@@ -334,6 +444,13 @@ int main(void) {
                     g_showSetupMenu = false;
                     handled = true;
                 }
+				else if (CheckCollisionPointRec(m, (Rectangle){ 360, 75, 250, 30 })) {
+                    g_showTriggerWindow = true;
+                    g_showSetupMenu = false;
+                    g_selectedTriggerCh_Temp = g_triggerChannel;
+                    g_triggerMode_Temp = g_triggerMode;
+                    handled = true;
+                }
             }
 
             // 3. 如果前面都沒處理，才處理「導覽列」按鈕
@@ -408,7 +525,22 @@ if (g_showSetupWindow && g_activeInputIdx != -1) {
     // 按下 Enter 或點擊其他地方結束輸入
     if (IsKeyPressed(KEY_ENTER)) g_activeInputIdx = -1;
 }
-
+if (g_showTriggerWindow && g_thresholdActive) {
+    int key = GetCharPressed();
+    while (key > 0) {
+        if (((key >= '0' && key <= '9') || key == '.' || key == '-') && strlen(g_triggerThresholdStr_Temp) < 10) {
+            int len = strlen(g_triggerThresholdStr_Temp);
+            g_triggerThresholdStr_Temp[len] = (char)key;
+            g_triggerThresholdStr_Temp[len + 1] = '\0';
+        }
+        key = GetCharPressed();
+    }
+    if (IsKeyPressed(KEY_BACKSPACE)) {
+        int len = strlen(g_triggerThresholdStr_Temp);
+        if (len > 0) g_triggerThresholdStr_Temp[len - 1] = '\0';
+    }
+    if (IsKeyPressed(KEY_ENTER)) g_thresholdActive = false;
+}
 
 
         if (GetMouseWheelMove() != 0) {
@@ -468,16 +600,19 @@ if (g_showSetupWindow && g_activeInputIdx != -1) {
         DrawText("Setup", 375, 22, 18, WHITE);
 
         if (g_showSetupMenu) {
-            Rectangle subMenu = { 360, 45, 250, 30 };
+            Rectangle subMenu = { 360, 45, 250, 60 };
             DrawRectangleRec(subMenu, GRAY);
             DrawRectangleLinesEx(subMenu, 1, WHITE);
             DrawText("Setup each channel sampling rate", 365, 52, 16, BLACK);
+            DrawLine(360, 75, 610, 75, WHITE);
+            DrawText("Trigger Settings", 365, 82, 16, BLACK);
         }
         // 畫彈出視窗 (蓋在最上層，甚至蓋住導覽列)
         DrawSetupWindow();
+		DrawTriggerWindow();
         EndDrawing();
     }
-
+    SaveTriggerSettings();
     // 清理 (略)
     CloseWindow();
     return 0;
